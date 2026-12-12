@@ -136,30 +136,38 @@ extension Store {
             return
         }
         while let closed = closedTabs.popLast() {
-            guard let g = groups.firstIndex(where: { $0.id == closed.group }) ?? groups.indices.first else { continue }
-            var tab = closed.tab
-            if let session = tab.agentSession, forgottenSessions.remove(session) != nil { scheduleSave() }   // undoes Close & Forget
-            tab.id = UUID()
-            tab.forkOnStart = nil
-            tab.background = nil
-            // A stopped background session resumes in the tab, unless it's still live (stopping can lag, or failed):
-            // then the tab attaches to it rather than start a second copy.
-            let original = closed.tab.attachJobId
-            if let original, liveBackgroundJobs.values.contains(original) {
-                tab.attachJobId = original
-                DebugLog.log("reopen: background job \(original) is still running; attaching to it", "tab")
-            } else {
-                tab.attachJobId = tab.agentSession.flatMap { liveBackgroundJobs[$0] }.flatMap { stoppingJobs.contains($0) ? nil : $0 }
-            }
-            if tab.kind == .shell, tab.agentSession == nil { tab.lastAgentName = nil }
-            groups[g].tabs.insert(tab, at: min(closed.index, groups[g].tabs.count))
-            DebugLog.log("reopened closed tab as \(tab.id.uuidString.prefix(8)) kind=\(tab.kind.rawValue)", "tab")
-            selectTab(tab.id)
-            scheduleSave()
-            if tab.agentSession != nil, agent(of: tab) != nil { coverWhileResuming(tab.id, name: title(for: tab)) }
-            return
+            if restore(closed) != nil { return }
         }
         NSSound.beep()
+    }
+
+    /// Puts a closed tab back: in its own group at its old place, or at the end of `groupID` when given (its own
+    /// group gone: the first). Nil when there's no group at all.
+    func restore(_ closed: ClosedTab, in groupID: UUID? = nil) -> UUID? {
+        let moved = groupID.flatMap { id in groups.firstIndex { $0.id == id } }
+        guard let g = moved ?? groups.firstIndex(where: { $0.id == closed.group }) ?? groups.indices.first else { return nil }
+        var tab = closed.tab
+        if let session = tab.agentSession, forgottenSessions.remove(session) != nil { scheduleSave() }   // undoes Close & Forget
+        tab.id = UUID()
+        tab.forkOnStart = nil
+        tab.background = nil
+        // A stopped background session resumes in the tab, unless it's still live (stopping can lag, or failed):
+        // then the tab attaches to it rather than start a second copy.
+        let original = closed.tab.attachJobId
+        if let original, liveBackgroundJobs.values.contains(original) {
+            tab.attachJobId = original
+            DebugLog.log("reopen: background job \(original) is still running; attaching to it", "tab")
+        } else {
+            tab.attachJobId = tab.agentSession.flatMap { liveBackgroundJobs[$0] }.flatMap { stoppingJobs.contains($0) ? nil : $0 }
+        }
+        if tab.kind == .shell, tab.agentSession == nil { tab.lastAgentName = nil }
+        let home = groups[g].id == closed.group
+        groups[g].tabs.insert(tab, at: home ? min(closed.index, groups[g].tabs.count) : groups[g].tabs.count)
+        DebugLog.log("reopened closed tab as \(tab.id.uuidString.prefix(8)) kind=\(tab.kind.rawValue)", "tab")
+        selectTab(tab.id)
+        scheduleSave()
+        if tab.agentSession != nil, agent(of: tab) != nil { coverWhileResuming(tab.id, name: title(for: tab)) }
+        return tab.id
     }
 
     /// Everything a tab owns goes with it: its terminal, its runtime state, and the background session it's

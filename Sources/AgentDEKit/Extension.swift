@@ -133,6 +133,13 @@ public protocol AgentDEHost: AnyObject {
     /// returns its id.
     @discardableResult
     func openTab(agent: String?, in group: UUID, folder: String?, title: String?) -> UUID?
+    /// Resumes agent session `session` (Claude's session id, Codex's thread id…) in a new tab, as Recent does
+    /// but never asking, and returns the tab's id. A session already open in a tab returns that tab. A tab
+    /// closed since launch comes back where it was; otherwise `agent` and `folder` default to what Recent, Older
+    /// or a pin knows, and the tab goes in `group`, else the group holding its folder. Fails, saying why, for a
+    /// session the app doesn't know (without `agent` and `folder`), a folder that's gone, or a session running
+    /// outside the app.
+    func resumeSession(_ session: String, agent: String?, in group: UUID?, folder: String?) -> Result<UUID, HostError>
 
     /// Small per-tab values an extension keeps with the tab (saved with it). Keys are namespaced by the
     /// extension's id.
@@ -154,6 +161,9 @@ public protocol AgentDEHost: AnyObject {
 public extension AgentDEHost {
     func viewerLastOpened(_ item: String) -> Date? { nil }
     func tab(owningProcess pid: pid_t) -> UUID? { nil }
+    func resumeSession(_ session: String, agent: String?, in group: UUID?, folder: String?) -> Result<UUID, HostError> {
+        .failure(HostError("This version of AgentDE can't resume sessions for extensions."))
+    }
 
     /// An extension's saved settings, decoded, or `fallback`.
     func settings<T: Decodable>(_ type: T.Type, for ext: AgentDEExtension, fallback: T) -> T {
@@ -163,6 +173,12 @@ public extension AgentDEHost {
     func saveSettings<T: Encodable>(_ value: T, for ext: AgentDEExtension) {
         setSettingsData(try? JSONEncoder().encode(value), for: ext)
     }
+}
+
+/// Why the app couldn't do what an extension asked, in words to pass on to the user or agent that asked.
+public struct HostError: Error, Equatable {
+    public let message: String
+    public init(_ message: String) { self.message = message }
 }
 
 /// A tab as extensions see it.

@@ -134,16 +134,19 @@ extension Store {
     static func searchable(_ all: [RecentSession], for group: GroupModel, in groups: [GroupModel], open: Set<String>) -> [RecentSession] {
         let pinned = groups.flatMap { ($0.pinnedSessions ?? []).map(\.sessionId) }
         let hidden = open.union(pinned)
-        let dirs = groups.map { normalized($0.dir) }
-        return all.filter { session in
-            guard !hidden.contains(session.sessionId) else { return false }
-            let cwd = normalized(session.cwd)
-            var owner: Int?
-            for (i, dir) in dirs.enumerated() where cwd == dir || cwd.hasPrefix(dir == "/" ? dir : dir + "/") {
-                if owner == nil || dir.count > dirs[owner!].count { owner = i }
-            }
-            return owner.map { groups[$0].id } == group.id
+        return all.filter { !hidden.contains($0.sessionId) && Self.group(holding: $0.cwd, in: groups)?.id == group.id }
+    }
+
+    /// The group with the deepest folder that holds `folder` (the first in the sidebar on a tie).
+    static func group(holding folder: String, in groups: [GroupModel]) -> GroupModel? {
+        let cwd = normalized(folder)
+        var owner: (group: GroupModel, depth: Int)?
+        for group in groups {
+            let dir = normalized(group.dir)
+            guard cwd == dir || cwd.hasPrefix(dir == "/" ? dir : dir + "/"), dir.count > owner?.depth ?? -1 else { continue }
+            owner = (group, dir.count)
         }
+        return owner?.group
     }
 
     /// `searchable` for one group, from what the scans found so far.
@@ -196,14 +199,7 @@ extension Store {
 
     func resumeRecentSession(_ session: RecentSession, in groupID: UUID) {
         guard let cwd = folderToResume(session) else { return }
-        // Already running as a background session (Claude's): attach to it rather than starting a second copy.
-        if let job = Agents.byID(session.agent)?.liveBackgroundJob(session: session.sessionId, store: self) {
-            if let id = newAgentTab(session.agent, in: groupID, session: session.sessionId, cwd: cwd, attachJobId: job) {
-                coverWhileResuming(id, name: session.name)
-            }
-            return
-        }
-        if liveSessionIds.contains(session.sessionId) {
+        if runsElsewhere(session) {
             let alert = NSAlert()
             alert.messageText = "\(session.name) is running somewhere else"
             alert.informativeText = "Resuming it here makes two copies of the same session. Close the other one first, or open it anyway."
@@ -211,12 +207,59 @@ extension Store {
             alert.addButton(withTitle: "Cancel")
             guard alert.runModal() == .alertFirstButtonReturn else { return }
         }
-        if let id = newAgentTab(session.agent, in: groupID, session: session.sessionId, cwd: cwd), let (g, t) = locate(id) {
-            groups[g].tabs[t].lastAgentName = session.name
-            if let name = sessionTitles[session.sessionId] { groups[g].tabs[t].customTitle = name }
-            scheduleSave()
-            coverWhileResuming(id, name: session.name)
+        startResuming(session, in: groupID, cwd: cwd)
+    }
+
+    /// For extensions (`AgentDEHost.resumeSession`): the same as resuming from Recent, without ever asking. A tab
+    /// closed this run comes back as Reopen Closed Tab brings it (title, viewer and all); otherwise Recent, Older
+    /// or a pin says the session's agent and folder, unless they're given.
+    func resumeSession(_ session: String, agent agentID: String?, in groupID: UUID?, folder: String?) -> Result<UUID, HostError> {
+        func fail(_ message: String) -> Result<UUID, HostError> { .failure(HostError(message)) }
+        if let open = groups.lazy.flatMap(\.tabs).first(where: { $0.agentSession == session }) { return .success(open.id) }
+        if let groupID, !groups.contains(where: { $0.id == groupID }) { return fail("There's no group \(groupID.uuidString).") }
+        if agentID == nil, folder == nil, let i = closedTabs.lastIndex(where: { $0.tab.agentSession == session }) {
+            let closed = closedTabs[i]
+            if let job = closed.tab.attachJobId, stoppingJobs.contains(job) {
+                return fail("\(title(for: closed.tab)) is still stopping. Try again in a few seconds.")
+            }
+            closedTabs.remove(at: i)
+            return restore(closed, in: groupID).map { .success($0) } ?? fail("There's no group to reopen it in.")
         }
+        let known = (recentSessions + (olderSessions ?? []) + groups.flatMap { $0.pinnedSessions ?? [] }).first { $0.sessionId == session }
+        guard let agentID = agentID ?? known?.agent else {
+            return fail("AgentDE doesn't know session \(session): it isn't in Recent, Older, a pin or a tab closed since launch. "
+                        + "Give its agent and folder to resume it anyway.")
+        }
+        guard Agents.byID(agentID) != nil else { return fail("There's no agent \(agentID).") }
+        guard let cwd = folder ?? known?.cwd else { return fail("Give the folder session \(session) ran in.") }
+        guard TerminalSession.canEnter(folder: cwd) else { return fail("\(cwd) no longer exists.") }
+        let resumed = RecentSession(sessionId: session, name: known.map(named)?.name ?? String(session.prefix(8)), cwd: cwd,
+                                    lastActive: known?.lastActive ?? Date(), agent: agentID)
+        if runsElsewhere(resumed) { return fail("\(resumed.name) is running outside AgentDE. Close it there first.") }
+        let target = groupID ?? Self.group(holding: cwd, in: groups)?.id
+        return startResuming(resumed, in: target, cwd: cwd).map { .success($0) } ?? fail("AgentDE couldn't open a tab for it.")
+    }
+
+    /// Running, but not in a tab nor as a background job a tab can attach to: resuming would make a second copy.
+    private func runsElsewhere(_ session: RecentSession) -> Bool {
+        liveSessionIds.contains(session.sessionId)
+            && Agents.byID(session.agent)?.liveBackgroundJob(session: session.sessionId, store: self) == nil
+    }
+
+    @discardableResult
+    private func startResuming(_ session: RecentSession, in groupID: UUID?, cwd: String) -> UUID? {
+        // Already running as a background session (Claude's): attach to it rather than starting a second copy.
+        if let job = Agents.byID(session.agent)?.liveBackgroundJob(session: session.sessionId, store: self) {
+            guard let id = newAgentTab(session.agent, in: groupID, session: session.sessionId, cwd: cwd, attachJobId: job) else { return nil }
+            coverWhileResuming(id, name: session.name)
+            return id
+        }
+        guard let id = newAgentTab(session.agent, in: groupID, session: session.sessionId, cwd: cwd), let (g, t) = locate(id) else { return nil }
+        groups[g].tabs[t].lastAgentName = session.name
+        if let name = sessionTitles[session.sessionId] { groups[g].tabs[t].customTitle = name }
+        scheduleSave()
+        coverWhileResuming(id, name: session.name)
+        return id
     }
 
     /// Covers a tab that's resuming a session (`LoadingCover`) until `ResumeCover` says the agent is ready.

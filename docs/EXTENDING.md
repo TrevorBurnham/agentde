@@ -73,6 +73,7 @@ An extension is a class with an `id` (stable: it namespaces the extension's save
 | `type(_:into:byYou:)` | Types text into a tab's terminal, as if pasted; `"\r"` presses Return. A message to an agent waits out a permission prompt (returns false) and stashes your draft first. Typing the app does on its own (`byYou: false`, and `type(_:into:)`) also waits until you haven't typed in that tab for 10 s; something the user just clicked, such as an answer, doesn't |
 | `openInViewer(_:tab:select:)` | Shows a file path or link in a tab's viewer |
 | `openTab(agent:in:folder:title:)` | Opens a new tab running that agent (`"claude"`, `"codex"`, an added agent's id; nil for a shell) and returns its id |
+| `resumeSession(_:agent:in:folder:)` | Resumes an agent session in a new tab, as Recent does but never asking, and returns its id (a session already open returns its tab). A tab closed since launch comes back where it was; otherwise the agent and folder default to what Recent, Older or a pin knows, and the group to the one holding the folder. Fails with a `HostError` saying why |
 | `value`, `setValue` | Per-tab values (below) |
 | `settingsData`, `setSettingsData`, `settings(_:for:fallback:)`, `saveSettings(_:for:)` | The extension's settings (below) |
 | `showProblem(_:_:)` | A modal alert with one OK button |
